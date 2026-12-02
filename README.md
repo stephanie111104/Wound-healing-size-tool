@@ -43,6 +43,14 @@ If the 0 h outline (red line) is wrong for a well, correct it and run again; tha
 3. Save it with **File > Save As > Selection...** into a folder called `corrections` inside the plate folder, named `<Well>_0h.roi` (for example `corrections/C4_0h.roi`).
 4. Run the tool again on the plate. The run log lists the wells that used a manual outline, and the `method` column says `manual correction`. The 6 h / 24 h images are measured inside your outline.
 
+### Fixing where the outline sits on a later image
+
+The tool lines each later image up with the 0 h image using the alignment marker and debris, which stay fixed to the plate. If an image has neither in view, it can't be lined up: the outline is left unshifted and the `qc_flag` says *Could not line up with 0h*. To place it by hand:
+
+1. In Fiji, open the later image (e.g. `C4_24H.jpg`) and drag on its outline from the results folder (`outlines/C4_24h_outline.roi`).
+2. Move the whole outline (drag inside it) until it sits on the same part of the plate as at 0 h. Don't reshape it.
+3. Save it with **File > Save As > Selection...** into the plate's `corrections` folder as `<Well>_<time>h.roi` (e.g. `corrections/C4_24h.roi`) and run the tool again.
+
 Command line (optional): `python run_wound_analysis.py "path/to/plate folder" [--workers N]`.
 
 ### Method

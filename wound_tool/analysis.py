@@ -500,30 +500,55 @@ def outline_check(nl, nr, W):
 
 
 # ============================================================ later time points
-def align(a0, at, min_score=0.5, max_shift=300):
-    """Shift (dy, dx) that moves the 0 h field onto image ``at``, matched on the fixed debris pattern
-    in a 3 x 4 grid of regions. Returns (dy, dx), number of confident regions, best score."""
-    blob = lambda a: ndi.gaussian_filter(a, 6) - ndi.gaussian_filter(a, 50)
-    b0, bt = blob(a0), blob(at)
+def fixed_features(a):
+    """Blurry structure at the scale of marker ink and debris spots (sigma 6-50). Sharp cells average
+    out at this scale; the marker is fixed to the plate, so it lines time points up."""
+    return ndi.gaussian_filter(a, 6) - ndi.gaussian_filter(a, 50)
+
+
+def align(a0, at, min_score=0.5, max_shift=300, edges=None, n_tmpl=16, size=320, margin=100, tol=10):
+    """Shift (dy, dx) that moves the 0 h field onto image ``at``.
+
+    Templates are placed where the 0 h image has the most fixed structure (marker ink, debris), away
+    from the scratch (``edges`` = 0 h XL, XR), whose edges move as it closes. Each template is found in
+    ``at`` within +-max_shift px; the shift most templates agree on (within ``tol`` px) wins.
+    Returns (dy, dx), number of agreeing confident templates, best score, spread among them."""
+    b0, bt = fixed_features(a0), fixed_features(at)
     H, W = a0.shape
-    hs, ws = 420, 520
+    E = ndi.uniform_filter(b0 * b0, size)
+    h = size // 2
+    E[:h + 10], E[H - h - 10:], E[:, :h + 10], E[:, W - h - 10:] = -1, -1, -1, -1
+    sat = remove_small_objects(a0 >= 250, max_size=300)    # burned-in overlays (scale bar box): fixed to
+    for sl in ndi.find_objects(ndi.label(sat)[0]) or []:    # the camera, not the plate -> never use them
+        E[max(0, sl[0].start - h - 20):sl[0].stop + h + 20, max(0, sl[1].start - h - 20):sl[1].stop + h + 20] = -1
+    if edges is not None:                                   # keep templates off the moving cell fronts
+        XL, XR = edges                                      # (marker ink inside the scratch is fine)
+        xx = np.arange(W)[None, :]
+        near = lambda X: np.abs(xx - X[:, None]) < h + margin
+        E[near(XL) | near(XR)] = -1
     found = []
-    for y0 in np.linspace(60, H - hs - 60, 3).astype(int):
-        for x0 in np.linspace(60, W - ws - 60, 4).astype(int):
-            t = b0[y0:y0 + hs, x0:x0 + ws]
-            ya, yb = max(0, y0 - max_shift), min(H, y0 + hs + max_shift)
-            xa, xb = max(0, x0 - max_shift), min(W, x0 + ws + max_shift)
-            r = match_template(bt[ya:yb, xa:xb], t)
-            iy, ix = np.unravel_index(np.argmax(r), r.shape)
-            found.append((ya + iy - y0, xa + ix - x0, r.max()))
-    found = np.array(found)
-    good = found[found[:, 2] >= min_score]
-    n_good = len(good)
-    if n_good == 0:
-        good = found[np.argsort(found[:, 2])[-1:]]
-    dy, dx = np.median(good[:, 0]), np.median(good[:, 1])
+    for _ in range(n_tmpl):
+        cy, cx = np.unravel_index(np.argmax(E), E.shape)
+        if E[cy, cx] <= 0:
+            break
+        E[max(0, cy - size):cy + size, max(0, cx - size):cx + size] = -1
+        y0, x0 = cy - h, cx - h
+        t = b0[y0:y0 + size, x0:x0 + size]
+        ya, yb = max(0, y0 - max_shift), min(H, y0 + size + max_shift)
+        xa, xb = max(0, x0 - max_shift), min(W, x0 + size + max_shift)
+        r = match_template(bt[ya:yb, xa:xb], t)
+        iy, ix = np.unravel_index(np.argmax(r), r.shape)
+        found.append((ya + iy - y0, xa + ix - x0, r.max()))
+    if not found:                                           # nothing usable: assume no shift
+        return (0, 0), 0, 0.0, 0.0
+    f = np.array(found)
+    near = (np.abs(f[:, None, 0] - f[None, :, 0]) <= tol) & (np.abs(f[:, None, 1] - f[None, :, 1]) <= tol)
+    support = (near * np.clip(f[None, :, 2], 0, None)).sum(1)
+    sup = f[near[int(np.argmax(support))]]
+    dy, dx = np.median(sup[:, 0]), np.median(sup[:, 1])
+    good = sup[sup[:, 2] >= min_score]
     spread = float(np.abs(good[:, :2] - [dy, dx]).max()) if len(good) > 1 else 0.0
-    return (int(round(dy)), int(round(dx))), n_good, float(found[:, 2].max()), spread
+    return (int(round(dy)), int(round(dx))), len(good), float(f[:, 2].max()), spread
 
 
 def flat(a):
@@ -591,13 +616,20 @@ def drop_round_debris(op, band, deb_t, W, at=None, max_area=None, ecc_max=0.85, 
     return out
 
 
-def measure_later(a0, band0_edges, deb0, at):
+def measure_later(a0, band0_edges, deb0, at, shift=None):
     """Align ``at`` to ``a0`` and measure its cell-free area inside the aligned 0 h outline.
     Returns dict with mask, outline and alignment info."""
     XL, XR = band0_edges
-    (dy, dx), n_good, best, spread = align(a0, at)
+    if shift is not None:                                   # placed by hand (corrections folder)
+        (dy, dx), n_good, best, spread, how = shift, 0, 0.0, 0.0, 'manual'
+    else:
+        (dy, dx), n_good, best, spread = align(a0, at, edges=(XL, XR))
+        how = 'fixed features'
+        if n_good < 2:                  # nothing fixed (marker/debris) matched: a guess would be worse than none
+            dy, dx, how = 0, 0, 'none'
     band = outline_mask(XL, XR, at.shape, dy, dx)
     op = gap_mask(at, a0, band, dy, dx)
     debt = shift_img(deb0.astype(float), dy, dx, fill=0) > 0.5
     op = drop_round_debris(op, band, debt, at.shape[1], at=at)
-    return dict(open=op, band=band, shift=(dy, dx), n_confident=n_good, best_score=best, spread=spread)
+    return dict(open=op, band=band, shift=(dy, dx), n_confident=n_good, best_score=best, spread=spread,
+                align_method=how)

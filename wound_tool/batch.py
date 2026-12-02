@@ -176,15 +176,19 @@ def well_figure(well, items, path):
     out.save(path, quality=90)
 
 
+def roi_points(XL, XR, step=5):
+    """Polygon points (x, y) of an outline, as written to the .roi files."""
+    H = len(XL)
+    ys = list(range(0, H, step)) + [H - 1]
+    return np.array([(float(XL[y]), float(y)) for y in ys] + [(float(XR[y]), float(y)) for y in reversed(ys)])
+
+
 def save_roi(XL, XR, path, step=5):
     try:
         import roifile
     except ImportError:
         return False
-    H = len(XL)
-    ys = list(range(0, H, step)) + [H - 1]
-    pts = [(float(XL[y]), float(y)) for y in ys] + [(float(XR[y]), float(y)) for y in reversed(ys)]
-    roi = roifile.ImagejRoi.frompoints(np.array(pts))
+    roi = roifile.ImagejRoi.frompoints(roi_points(XL, XR, step))
     roi.roitype = roifile.ROI_TYPE.POLYGON
     roi.tofile(path)
     return True
@@ -218,6 +222,34 @@ def find_correction(folder, well):
         if os.path.isfile(p):
             return p
     return None
+
+
+def find_shift_correction(folder, well, t):
+    """A hand-placed outline for a later time point: corrections/<well>_<t>h.roi."""
+    p = os.path.join(folder, CORRECTIONS_DIR, '%s_%sh.roi' % (well, fmt_time(t)))
+    return p if os.path.isfile(p) else None
+
+
+def outline_shift(m0, m1, max_dy=300):
+    """(dy, dx) that moves outline mask m0 onto m1, from their left/right edges row by row.
+    Rows cut off at the image border are ignored; if the edges have no shape to lock onto
+    (straight scratch), the smallest vertical shift is used."""
+    r0, r1 = m0.any(1), m1.any(1)
+    x0, x1 = edges_of(m0), edges_of(m1)
+    H = len(r0)
+    best = None
+    for dy in range(-max_dy, max_dy + 1):
+        y = np.arange(max(0, -dy), min(H, H - dy))
+        y = y[r0[y] & r1[y + dy]]
+        y = y[(y > 2) & (y < H - 3) & (y + dy > 2) & (y + dy < H - 3)]   # skip rows at the image border
+        if len(y) < 50:
+            continue
+        d = np.concatenate([x1[0][y + dy] - x0[0][y], x1[1][y + dy] - x0[1][y]])
+        dx = float(np.median(d))
+        cost = float(np.mean(np.abs(d - dx))) + 1e-3 * abs(dy)
+        if best is None or cost < best[0]:
+            best = (cost, dy, dx)
+    return (0, 0) if best is None else (int(best[1]), int(round(best[2])))
 
 
 def load_correction(path, shape_orig, shape_work):
@@ -289,7 +321,18 @@ def process_well(well, times, folder, outdir):
             qc.append('Image size differs from 0h (%dx%d vs %dx%d)' % (gt.shape[1], gt.shape[0], g0.shape[1], g0.shape[0]))
             gt = np.asarray(Image.fromarray(gt.astype(np.float32), mode='F').resize((g0.shape[1], g0.shape[0]), Image.LANCZOS)).astype(float)
         at, _ = to_work(gt)
-        r = an.measure_later(a0, (XL, XR), deb0, at)
+        shift = None
+        corr_t = find_shift_correction(folder, well, t)
+        if corr_t:                                        # outline moved into place by hand
+            import roifile
+            p1 = np.asarray(roifile.ImagejRoi.fromfile(corr_t).coordinates(), float)
+            p0 = roi_points(e0[0], e0[1])
+            if p1.shape == p0.shape:                      # the exported outline, moved: read the shift off it
+                d = np.median(p1 - p0, axis=0) * at.shape[1] / gt.shape[1]
+                shift = (int(round(d[1])), int(round(d[0])))
+            else:                                         # a redrawn outline: match its edges
+                shift = outline_shift(band0, load_correction(corr_t, gt.shape, at.shape)[2])
+        r = an.measure_later(a0, (XL, XR), deb0, at, shift=shift)
         if not rows0.all():                               # outline doesn't span the image: keep its rows only
             keep = an.shift_img(np.broadcast_to(rows0[:, None], band0.shape).astype(float), *r['shift'], fill=0) > 0.5
             r['band'] &= keep
@@ -297,8 +340,9 @@ def process_well(well, times, folder, outdir):
         op_o = to_orig(r['open'], gt.shape)
         band_o = to_orig(r['band'], gt.shape)
         At = int(op_o.sum())
-        if r['n_confident'] < 2:
-            qc.append('Low alignment confidence (%d of 12 regions matched); check outline placement' % r['n_confident'])
+        if r['align_method'] == 'none':
+            qc.append('Could not line up with 0h (no marker or debris matched); outline NOT shifted; '
+                      'check its placement and move it by hand if needed (see README)')
         elif r['spread'] > 6:
             qc.append('Alignment regions disagree by up to %.0f px; check outline placement' % r['spread'])
         if At > prev_open + 0.02 * A0:
@@ -310,7 +354,10 @@ def process_well(well, times, folder, outdir):
         if e is not None:
             save_roi(e[0], e[1], os.path.join(outdir, 'outlines', '%s_%sh_outline.roi' % (well, fmt_time(t))))
         dy, dx = r['shift']
-        notes.append('%sh shift vs 0h: dy=%d dx=%d px (working size), %d/12 regions matched' % (fmt_time(t), dy, dx, r['n_confident']))
+        k = gt.shape[1] / at.shape[1]                     # report in original-image pixels
+        how = {'manual': 'hand-placed outline (corrections folder)', 'none': 'nothing (not aligned)'}.get(
+            r['align_method'], '%s, %d templates agreed' % (r['align_method'], r['n_confident']))
+        notes.append('%sh shift vs 0h: dy=%d dx=%d px, aligned on %s' % (fmt_time(t), round(dy * k), round(dx * k), how))
         rows.append(dict(well=well, time=t, filename=times[t], width=gt.shape[1], height=gt.shape[0],
                          scratch=At, method='cell-free gaps inside aligned 0h outline', qc=qc))
         items.append((t, times[t], preview_rgb(pt), ov, '%.1f%% closed' % (100 * (1 - At / max(A0, 1)))))
@@ -484,6 +531,11 @@ def run(folder, workers=None, log=print):
     if ignored:
         log('  Ignored (not images): ' + ', '.join(ignored))
     corrected = [w for w in wells if find_correction(folder, w)]
+    moved = sorted(f[:-4] for f in os.listdir(os.path.join(folder, CORRECTIONS_DIR))
+                   if f.lower().endswith('.roi') and not f[:-4].endswith(('_0h', '_0h_outline'))) \
+        if os.path.isdir(os.path.join(folder, CORRECTIONS_DIR)) else []
+    if moved:
+        log('  Outline placed by hand (corrections folder): ' + ', '.join(moved))
     if corrected:
         log('  Manual 0h outline (corrections folder): ' + ', '.join(corrected))
     if not wells:
