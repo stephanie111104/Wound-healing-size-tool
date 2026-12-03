@@ -210,18 +210,8 @@ def edges_of(mask):
     return np.interp(yy, yy[ok], xl[ok]), np.interp(yy, yy[ok], xr[ok])
 
 
-# ============================================================ manual corrections
+# ============================================================ hand-placed outline for a later image
 CORRECTIONS_DIR = 'corrections'
-
-
-def find_correction(folder, well):
-    """A hand-corrected 0 h outline for ``well``: corrections/<well>_0h.roi (or _0h_outline.roi)."""
-    d = os.path.join(folder, CORRECTIONS_DIR)
-    for name in ('%s_0h.roi' % well, '%s_0h_outline.roi' % well):
-        p = os.path.join(d, name)
-        if os.path.isfile(p):
-            return p
-    return None
 
 
 def find_shift_correction(folder, well, t):
@@ -281,13 +271,8 @@ def process_well(well, times, folder, outdir):
     p0 = os.path.join(folder, times[0.0])
     g0 = load_gray(p0)
     a0, s0 = to_work(g0)
-    corr = find_correction(folder, well)
-    if corr:                                              # hand-corrected outline wins
-        XL, XR, band0 = load_correction(corr, g0.shape, a0.shape)
-        method0 = '0h scratch outline: manual correction (%s)' % os.path.basename(corr)
-    else:
-        XL, XR, band0 = an.outline_0h(a0)
-        method0 = '0h scratch outline (reference, 100% cell-free)'
+    XL, XR, band0 = an.outline_0h(a0)
+    method0 = '0h scratch outline (reference, 100% cell-free)'
     rows0 = band0.any(1)                                  # rows the outline covers
     film = an.film_mask_strict(a0)
     film_frac = float((film & band0).sum() / max(band0.sum(), 1))
@@ -530,14 +515,11 @@ def run(folder, workers=None, log=print):
         log('  PROBLEM: ' + msg)
     if ignored:
         log('  Ignored (not images): ' + ', '.join(ignored))
-    corrected = [w for w in wells if find_correction(folder, w)]
     moved = sorted(f[:-4] for f in os.listdir(os.path.join(folder, CORRECTIONS_DIR))
-                   if f.lower().endswith('.roi') and not f[:-4].endswith(('_0h', '_0h_outline'))) \
+                   if f.lower().endswith('.roi')) \
         if os.path.isdir(os.path.join(folder, CORRECTIONS_DIR)) else []
     if moved:
         log('  Outline placed by hand (corrections folder): ' + ', '.join(moved))
-    if corrected:
-        log('  Manual 0h outline (corrections folder): ' + ', '.join(corrected))
     if not wells:
         log('\nNo wells to analyse. Check the file names (e.g. A1_0h.tif, A1_24h.tif).')
         return None

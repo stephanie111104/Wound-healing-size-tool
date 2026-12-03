@@ -34,15 +34,6 @@ This repository holds two tools:
    - `run_log.txt`: alignment details and any warnings
 4. Check only the rows whose `qc_flag` is not `OK`.
 
-### Fixing a wrong 0 h outline by hand
-
-If the 0 h outline (red line) is wrong for a well, correct it and run again; that well then uses your outline:
-
-1. In Fiji, open the well's 0 h image, then open its outline from the results folder: `outlines/<Well>_0h_outline.roi` (drag it onto the image).
-2. Drag the outline's points to where the scratch edge really is (or draw a new outline with the polygon tool). Keep it one closed shape that runs from the top of the image to the bottom.
-3. Save it with **File > Save As > Selection...** into a folder called `corrections` inside the plate folder, named `<Well>_0h.roi` (for example `corrections/C4_0h.roi`).
-4. Run the tool again on the plate. The run log lists the wells that used a manual outline, and the `method` column says `manual correction`. The 6 h / 24 h images are measured inside your outline.
-
 ### Fixing where the outline sits on a later image
 
 The tool lines each later image up with the 0 h image using the alignment marker and debris, which stay fixed to the plate. If an image has neither in view, it can't be lined up: the outline is left unshifted and the `qc_flag` says *Could not line up with 0h*. To place it by hand:

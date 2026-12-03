@@ -126,6 +126,48 @@ def outline_mask(XL, XR, shape, dy=0, dx=0):
     return (xx >= xl[:, None]) & (xx <= xr[:, None])
 
 
+# ============================================================ 0 h: speck removal
+def speck_mask(a, rel=8.0, max_area=500, max_major=30, min_round=0.3, radius=45, max_neighbours=3, grow=3):
+    """Tiny, sharp, compact specks (dust, dead-cell fragments) sitting alone on the plate.
+
+    Specks have as much fine texture as cells, so inside the empty scratch they were read as cells and
+    the edge stopped short. A speck is a small, compact object of strong fine-scale contrast with
+    (almost) no other such objects within ``radius`` px. Cells are long, or sit packed among many
+    other cells, so they never qualify. The contrast threshold is ``rel`` x the quiet-plastic level
+    (the 10th percentile), not the cell sheet's own texture."""
+    e = enhance(a)
+    s = np.abs(ndi.gaussian_filter(e, 1.0) - ndi.gaussian_filter(e, 4.0))
+    thr = rel * max(np.percentile(s, 10), 0.05)
+    lab = label(s > thr)
+    props = [rp for rp in regionprops(lab) if rp.area >= 4]
+    if not props:
+        return np.zeros(a.shape, bool)
+    cen = np.array([rp.centroid for rp in props])
+    cand = np.zeros(len(props), bool)
+    for i, rp in enumerate(props):
+        cand[i] = (rp.area <= max_area and rp.axis_major_length <= max_major
+                   and rp.axis_minor_length / max(rp.axis_major_length, 1.0) >= min_round)
+    d = np.hypot(cen[:, None, 0] - cen[None, :, 0], cen[:, None, 1] - cen[None, :, 1])
+    neighbours = ((d < radius).sum(1) - 1)
+    out = np.zeros(a.shape, bool)
+    for i, rp in enumerate(props):
+        if cand[i] and neighbours[i] <= max_neighbours:
+            sl = rp.slice
+            out[sl] |= lab[sl] == rp.label
+    return ndi.binary_dilation(out, iterations=grow)
+
+
+def remove_specks(a, **kw):
+    """Image with specks painted over by the surrounding brightness (smooth fill, no new texture)."""
+    m = speck_mask(a, **kw)
+    if not m.any():
+        return a
+    w = (~m).astype(float)
+    num = ndi.gaussian_filter(a * w, 8)
+    den = np.maximum(ndi.gaussian_filter(w, 8), 1e-3)
+    return np.where(m, num / den, a)
+
+
 # ============================================================ 0 h: coarse outline
 def debris_painted(a, s=10, thr=7, grow=8):
     e = enhance(a)
@@ -445,6 +487,7 @@ def _refine(C, XL, XR, out_max=80, in_max=170, link=5, deep=200, med=31, smooth=
 
 def outline_0h(a0):
     """Final 0 h scratch outline. Returns (left_edge, right_edge, mask), edges as x per row."""
+    a0 = remove_specks(a0)                  # isolated specks in the empty scratch must not read as cells
     H = a0.shape[0]
     y = np.arange(H, dtype=float)
     XL, XR = traced_edges(a0)
@@ -616,6 +659,35 @@ def drop_round_debris(op, band, deb_t, W, at=None, max_area=None, ecc_max=0.85, 
     return out
 
 
+def drop_floating_cells(op, band, W, max_area=None, min_round=0.4, min_solidity=0.85, link=12, edge=6):
+    """Small, round objects floating loose in the gap are not migrated cells -> counted as open.
+
+    Migrating cells arrive as a front that stays connected to the cell sheet outside the outline, and
+    they are elongated. Dead or detached cells are round and sit free in the gap. A round object is
+    dropped only if the cluster it belongs to (objects within ``link`` px of each other) never reaches
+    the cell sheet outside the outline. Elongated objects and anything connected to the sheet stay."""
+    if max_area is None:
+        max_area = 3000 * (W / 2576) ** 2
+    cells = band & ~op
+    if not cells.any():
+        return op
+    outside = ~ndi.binary_erosion(band, iterations=edge, border_value=1)              # outline border and beyond = sheet side
+    grp, _ = ndi.label(ndi.binary_dilation(cells, iterations=link))
+    attached = np.unique(grp[outside & ndi.binary_dilation(cells, iterations=edge)])
+    attached = set(attached[attached > 0].tolist())
+    lab = label(cells)
+    out = op.copy()
+    for rp in regionprops(lab):
+        sl = lab[rp.slice] == rp.label
+        if int(grp[rp.slice][sl][0]) in attached:
+            continue
+        fp = regionprops(ndi.binary_fill_holes(sl).astype(int))[0]
+        roundness = fp.axis_minor_length / max(fp.axis_major_length, 1.0)
+        if fp.area <= max_area and roundness >= min_round and fp.solidity >= min_solidity:
+            out[rp.slice][sl] = True
+    return out
+
+
 def measure_later(a0, band0_edges, deb0, at, shift=None):
     """Align ``at`` to ``a0`` and measure its cell-free area inside the aligned 0 h outline.
     Returns dict with mask, outline and alignment info."""
@@ -631,5 +703,6 @@ def measure_later(a0, band0_edges, deb0, at, shift=None):
     op = gap_mask(at, a0, band, dy, dx)
     debt = shift_img(deb0.astype(float), dy, dx, fill=0) > 0.5
     op = drop_round_debris(op, band, debt, at.shape[1], at=at)
+    op = drop_floating_cells(op, band, at.shape[1])
     return dict(open=op, band=band, shift=(dy, dx), n_confident=n_good, best_score=best, spread=spread,
                 align_method=how)
