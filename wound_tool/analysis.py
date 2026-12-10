@@ -433,6 +433,32 @@ def traced_edges(a0, search=260, smooth=8, win=30, max_step=3, step_pen=0.04, ou
     return XL, XR
 
 
+def drop_scratch_blobs(C, XL, XR, pad=15, min_elong=3.0, min_area=600):
+    """Remove detections lying wholly inside the traced scratch unless they are long and thin (a cell).
+
+    Specks leave faint smudges even after remove_specks; the cell detectors pick those up as round
+    blobs out in the empty scratch. _refine links pieces across small gaps, so a few such blobs in a
+    row were chained to the sheet and pulled the edge into the scratch as a bump. A real cell front
+    crosses the traced edge (part of it lies in the sheet) and is kept; a detached spindle cell is
+    long and thin and is kept too."""
+    H, W = C.shape
+    xx = np.arange(W)[None, :]
+    inside = (xx > XL[:, None] + pad) & (xx < XR[:, None] - pad)
+    lab, n = ndi.label(C, np.ones((3, 3)))
+    if n == 0:
+        return C
+    idx = np.arange(1, n + 1)
+    area = ndi.sum(np.ones(C.shape), lab, idx)
+    frac_in = ndi.sum(inside, lab, idx) / np.maximum(area, 1)
+    drop = np.zeros(n + 1, bool)
+    drop[1:] = frac_in >= 0.95
+    for r in regionprops(lab):
+        if drop[r.label] and r.area >= min_area and \
+                r.axis_major_length / max(r.axis_minor_length, 1.0) >= min_elong:
+            drop[r.label] = False
+    return C & ~drop[lab]
+
+
 def _refine(C, XL, XR, out_max=80, in_max=170, link=5, deep=200, med=31, smooth=4):
     """Move each row's edge to the last/first cell that connects back to the cell sheet."""
     H, W = C.shape
@@ -468,8 +494,9 @@ def outline_0h(a0):
     film = film_mask_strict(a0)
     C1 = (clean_cell_map(a0, guide) | faint_cells(a0, guide)) & ~film     # sheet-connected incl. faint cells
     C1 |= cells_under_debris(a0, guide, film)                              # cells under large debris films
+    C1 = drop_scratch_blobs(C1, XL, XR)                                    # speck ghosts out in the scratch
     l1, r1 = _refine(C1, XL, XR, link=5)
-    l2, r2 = _refine(shape_cells(a0, guide), XL, XR, link=14)              # shape-validated cells only
+    l2, r2 = _refine(drop_scratch_blobs(shape_cells(a0, guide), XL, XR), XL, XR, link=14)  # shape-validated
     nl = gaussian_filter1d(np.maximum(l1, l2), 3)                          # tightest to the cells
     nr = gaussian_filter1d(np.minimum(r1, r2), 3)
     nl = np.maximum(nl, XL - 10)                                           # never further into the sheet
