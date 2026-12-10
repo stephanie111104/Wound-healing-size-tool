@@ -32,7 +32,7 @@ from scipy.signal import fftconvolve
 from scipy.ndimage import median_filter, gaussian_filter1d
 from skimage.filters import threshold_otsu, sato
 from skimage.feature import match_template
-from skimage.morphology import remove_small_objects, skeletonize, area_opening, area_closing
+from skimage.morphology import disk, remove_small_objects, skeletonize, area_opening, area_closing
 from skimage.measure import label, regionprops
 
 WORK_WIDTH = 2576          # image width the parameters were tuned on
@@ -740,6 +740,52 @@ def drop_floating_cells(op, band, W, max_area=None, min_round=0.4, min_solidity=
     return out
 
 
+def drop_speck_halos(op, band, at, q=97, min_piece=500, min_thin=100, thin_elong=3.0,
+                     cut=4, max_area=4000, min_frac=0.05, min_open=20000, min_round=0.75, max_round=3000):
+    """Specks and small round objects in the gap -> counted as open (cell-free).
+
+    The later-time cell test measures texture over a ~20 px radius, so a speck a few px across turns
+    into a round ~40 px 'cell', and rounded-up or floating cells show as perfect circles. Real cell
+    outlines form connected detail far larger than a speck. Blobs (thin necks cut first) are opened
+    when they hold no such detail, or when they are small, solid and near-circular. Detail is
+    thresholded against clearly empty plastic in the gap. Flat cells keep their place because they
+    belong to blobs that contain cell outlines."""
+    s = at.shape[1] / 2576
+    ref = band & ndi.binary_erosion(op, iterations=max(1, int(round(30 * s))))   # clearly empty plastic
+    if ref.sum() < min_open * s * s:
+        return op
+    bt = ndi.gaussian_filter(band_texture(at), 1.0)
+    det = label(bt > np.percentile(bt[ref], q))
+    keep = np.zeros(det.max() + 1, bool)
+    for r in regionprops(det):
+        if r.area >= min_piece * s * s or (r.area >= min_thin * s * s and
+                                           r.axis_major_length / max(r.axis_minor_length, 1) >= thin_elong):
+            keep[r.label] = True
+    real = keep[det]                                                  # cell outlines, not specks
+    cells = band & ~op
+    se = disk(max(1, int(round(cut * s))))
+    core = ndi.binary_opening(cells, structure=se)                   # cut thin necks: speck halo stuck to a cell
+    lab = label(core)
+    out = op.copy()
+    for r in regionprops(lab):
+        if r.area > max_area * s * s:
+            continue
+        sl = lab[r.slice] == r.label
+        fp = regionprops(ndi.binary_fill_holes(sl).astype(int))[0]
+        round_ = fp.axis_minor_length / max(fp.axis_major_length, 1) >= min_round and fp.solidity >= 0.9
+        if real[r.slice][sl].mean() < min_frac or (round_ and fp.area <= max_round * s * s):
+            m = np.zeros_like(cells); m[r.slice] = sl
+            out |= ndi.binary_dilation(m, structure=se, iterations=2) & cells
+    rest = label(band & ~out)                                         # crumbs left over, away from the sheet
+    border = ~ndi.binary_erosion(band, iterations=6, border_value=1)
+    for r in regionprops(rest):
+        if r.area < 400 * s * s:
+            sl = rest[r.slice] == r.label
+            if not border[r.slice][sl].any() and real[r.slice][sl].mean() < min_frac:
+                out[r.slice][sl] = True
+    return out
+
+
 def measure_later(a0, band0_edges, deb0, at, shift=None):
     """Align ``at`` to ``a0`` and measure its cell-free area inside the aligned 0 h outline.
     Returns dict with mask, outline and alignment info."""
@@ -755,6 +801,7 @@ def measure_later(a0, band0_edges, deb0, at, shift=None):
     op = gap_mask(at, a0, band, dy, dx)
     debt = shift_img(deb0.astype(float), dy, dx, fill=0) > 0.5
     op = drop_round_debris(op, band, debt, at.shape[1], at=at)
+    op = drop_speck_halos(op, band, at)
     op = drop_floating_cells(op, band, at.shape[1])
     return dict(open=op, band=band, shift=(dy, dx), n_confident=n_good, best_score=best, spread=spread,
                 align_method=how)
