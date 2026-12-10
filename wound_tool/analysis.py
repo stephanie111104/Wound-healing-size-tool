@@ -483,8 +483,60 @@ def _refine(C, XL, XR, out_max=80, in_max=170, link=5, deep=200, med=31, smooth=
     return nl, nr
 
 
+def snap_to_cells(a0, nl, nr, s=2.0, k=0.25, reach=90, sheet=150, med=15, max_gap=60):
+    """Push each edge outward, row by row, to the first cell texture, so no cell-free strip is left
+    between the outline and the cells.
+
+    The earlier steps give a smooth curve that cuts across the gaps between protruding cells. Here
+    texture is measured at fine scale (cell outlines), thresholded a quarter of the way from the empty
+    scratch's level to the sheet's, and kept only where it connects to the sheet (isolated specks out
+    in the scratch drop out). An edge only ever moves outward, by at most ``reach`` px: moving inward
+    on this weak signal followed noise in low-contrast images."""
+    H, W = a0.shape
+    t = ndi.gaussian_filter(band_texture(a0), s)
+    xx = np.arange(W)[None, :]
+    core = (xx > nl[:, None] + 60) & (xx < nr[:, None] - 60)
+    out = (xx < nl[:, None] - sheet) | (xx > nr[:, None] + sheet)
+    if not core.any() or not out.any():
+        return nl, nr
+    E, C = np.median(t[core]), np.median(t[out])
+    if C <= E:
+        return nl, nr
+    lab, _ = ndi.label(t > E + k * (C - E))
+    ids = np.unique(lab[out]); ids = ids[ids > 0]
+    cell = np.isin(lab, ids)                                   # only texture connected to the sheet
+    L, R = np.full(H, np.nan), np.full(H, np.nan)
+    for r in range(H):
+        a_, b_ = int(max(0, nl[r] - reach)), int(max(0, nl[r]))
+        hit = np.where(cell[r, a_:b_])[0]
+        if hit.size:
+            L[r] = a_ + hit[-1] + 1
+        a_, b_ = int(min(W, nr[r] + 1)), int(min(W, nr[r] + reach + 1))
+        hit = np.where(cell[r, a_:b_])[0]
+        if hit.size:
+            R[r] = a_ + hit[0] - 1
+
+    def fill(X, X0):
+        # rows with no cell in reach: short runs take their neighbours' edge (no tabs into the scratch),
+        # long runs keep the earlier edge (nothing to snap to there)
+        miss = np.isnan(X)
+        if miss.all():
+            return X0.copy()
+        y = np.arange(H)
+        Xi = np.interp(y, y[~miss], X[~miss])
+        lab, n = ndi.label(miss)
+        size = np.bincount(lab.ravel())
+        long_ = (lab > 0) & (size[lab] > max_gap)
+        return np.where(long_, X0, Xi)
+
+    L = np.minimum(median_filter(fill(L, nl), med, mode='nearest'), nl)  # outward only
+    R = np.maximum(median_filter(fill(R, nr), med, mode='nearest'), nr)
+    return L, R
+
+
 def outline_0h(a0):
     """Final 0 h scratch outline. Returns (left_edge, right_edge, mask), edges as x per row."""
+    raw = a0
     a0 = remove_specks(a0)                  # isolated specks in the empty scratch must not read as cells
     H = a0.shape[0]
     y = np.arange(H, dtype=float)
@@ -507,6 +559,7 @@ def outline_0h(a0):
     nl = gaussian_filter1d(np.maximum(nl, fl - 25), 4)
     nr = gaussian_filter1d(np.minimum(nr, fr + 25), 4)
     nl, nr = guard_edges(nl, nr, XL, XR)
+    nl, nr = snap_to_cells(raw, nl, nr)                                    # close to the cells, row by row
     return nl, nr, outline_mask(nl, nr, a0.shape)
 
 
