@@ -9,6 +9,6 @@ if [ ! -x .venv/bin/python ] || ! .venv/bin/python -c "import numpy, scipy, skim
   echo "then double-click setup_mac.command and wait for 'Setup complete'."
   read -n 1 -s -r -p "Press any key to close."; exit 1
 fi
-.venv/bin/python run_wound_analysis.py "$@"
+.venv/bin/python src/run_wound_analysis.py "$@"
 echo
 read -n 1 -s -r -p "Press any key to close."

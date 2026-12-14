@@ -1,0 +1,12 @@
+Wound healing batch analysis v1.0.0
+Plate folder: /home/claude/u/run
+Started: 2026-12-10 20:55:03.171567
+Finished: 2026-12-10 20:58:28.431439
+Workers: 1
+um per pixel: not set
+
+
+261117_D_si_B2: 205 s
+  6h shift vs 0h: dy=35 dx=-1 px, aligned on fixed features, 5 templates agreed
+  24h shift vs 0h: dy=43 dx=98 px, aligned on fixed features, 4 templates agreed
+  24h QC: Image size differs from 0h (1536x1024 vs 3072x2048)

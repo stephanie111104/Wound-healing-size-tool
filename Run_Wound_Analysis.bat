@@ -4,7 +4,7 @@ cd /d "%~dp0"
 if not exist ".venv\Scripts\python.exe" goto notsetup
 ".venv\Scripts\python.exe" -c "import numpy, scipy, skimage, PIL, openpyxl" >nul 2>nul
 if errorlevel 1 goto notsetup
-".venv\Scripts\python.exe" run_wound_analysis.py %*
+".venv\Scripts\python.exe" src\run_wound_analysis.py %*
 echo.
 pause
 exit /b 0
